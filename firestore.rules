@@ -2,17 +2,25 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{db}/documents {
 
+    // IMPORTANT: This conservative ruleset must be tested against intended
+    // multi-role workflows before deployment. It does not implement sharing
+    // between different parents/clinics/schools. See docs/SECURITY_REVIEW.md.
     function signedIn() {
       return request.auth != null;
     }
 
-    // Profiles are stored under the username, which is the part of the login email before "@"
     function myUsername() {
       return request.auth.token.email.split('@')[0];
     }
 
+    function isMyProfile(userId) {
+      return signedIn()
+        && request.auth.token.email == userId + '@jeevansetu.local';
+    }
+
     function hasProfile() {
-      return signedIn() && exists(/databases/$(db)/documents/users/$(myUsername()));
+      return signedIn() && exists(/databases/$(db)/documents/users/$(myUsername()))
+        && get(/databases/$(db)/documents/users/$(myUsername())).data.authUid == request.auth.uid;
     }
 
     function profile() {
@@ -23,67 +31,96 @@ service cloud.firestore {
       return hasProfile() && profile().villageId == v;
     }
 
-    // USER PROFILES
+    function childPath(childId) {
+      return /databases/$(db)/documents/children/$(childId);
+    }
+
+    // Current child records have registeredBy (username), but no verified
+    // parent/worker assignments. Until those exist, only the authenticated
+    // account that registered the child can open or change that record.
+    function canAccessChild(childId) {
+      return hasProfile() && exists(childPath(childId))
+        && get(childPath(childId)).data.registeredBy == myUsername();
+    }
+
+    // No cross-account lookup of contact information or self-assigned role changes.
     match /users/{userId} {
-      allow read: if signedIn();
-
-      // A user can create only their own profile (the login email must match the document ID)
-      allow create: if signedIn()
-                    && request.auth.token.email == userId + "@jeevansetu.local"
-                    && request.resource.data.authUid == request.auth.uid;
-
-      allow update: if signedIn()
-                    && resource.data.authUid == request.auth.uid
-                    && request.resource.data.authUid == request.auth.uid;
-
+      allow get: if isMyProfile(userId)
+        && resource.data.authUid == request.auth.uid;
+      allow list: if false;
+      allow create: if isMyProfile(userId)
+        && request.resource.data.authUid == request.auth.uid
+        && request.resource.data.id == userId
+        && request.resource.data.role in ['parent', 'asha', 'doctor', 'teacher'];
+      allow update: if isMyProfile(userId)
+        && resource.data.authUid == request.auth.uid
+        && request.resource.data.authUid == resource.data.authUid
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.role == resource.data.role;
       allow delete: if false;
     }
 
-    // CHILDREN (temporary: these pages don't use Firebase Auth yet)
     match /children/{childId} {
-      allow read, write: if true;
+      // Deny collection-wide child searches (Firestore rules do not filter
+      // query results); current UI must migrate to authorized child indexes.
+      allow get: if hasProfile()
+        && resource.data.registeredBy == myUsername();
+      allow list: if false;
+      allow create: if hasProfile()
+        && request.resource.data.childId == childId
+        && request.resource.data.registeredBy == myUsername();
+      allow update: if canAccessChild(childId)
+        && request.resource.data.childId == childId
+        && request.resource.data.registeredBy == resource.data.registeredBy;
+      allow delete: if false;
 
       match /vaccinations/{vaxCode} {
-        allow read, write: if true;
+        allow read, create, update: if canAccessChild(childId);
+        allow delete: if false;
       }
       match /performance/{entryId} {
-        allow read, write: if true;
+        allow read, create, update: if canAccessChild(childId);
+        allow delete: if false;
       }
       match /notes/{noteId} {
-        allow read, write: if true;
+        allow read, create, update: if canAccessChild(childId);
+        allow delete: if false;
       }
 
-      // SYNC OPS (new): created once, never changed or deleted
+      // Append-only sync operations; never permit unauthenticated replay.
       match /ops/{opId} {
-        allow read: if true;
-        allow create: if request.resource.data.id == opId;
+        allow read: if canAccessChild(childId);
+        allow create: if canAccessChild(childId)
+          && request.resource.data.id == opId
+          && request.resource.data.childId == childId
+          && request.resource.data.serverSeq is int
+          && request.resource.data.serverSeq > 0;
         allow update, delete: if false;
       }
 
-      // SYNC COUNTER (new): only ever goes up by exactly one
       match /meta/counter {
-        allow read: if true;
-        allow create: if request.resource.data.n == 1;
-        allow update: if request.resource.data.n == resource.data.n + 1;
+        allow read: if canAccessChild(childId);
+        allow create: if canAccessChild(childId)
+          && request.resource.data.n is int
+          && request.resource.data.n == 1;
+        allow update: if canAccessChild(childId)
+          && request.resource.data.n is int
+          && request.resource.data.n == resource.data.n + 1;
         allow delete: if false;
       }
     }
 
-    // VILLAGE EVENTS
-    // Note: this checks profile().villageId, but registration saves "place" instead.
-    // Decide how villages are stored before relying on this rule.
+    // Village events remain blocked unless the profile has a matching
+    // villageId. Registration currently saves "place", not "villageId".
     match /villages/{v}/events/{id} {
       allow read: if inVillage(v);
-
       allow create: if inVillage(v)
-                    && request.resource.data.authorUid == request.auth.uid
-                    && request.resource.data.villageId == v;
-
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.villageId == v;
       allow update: if inVillage(v)
-                    && resource.data.authorUid == request.auth.uid
-                    && request.resource.data.authorUid == request.auth.uid
-                    && request.resource.data.villageId == v;
-
+        && resource.data.authorUid == request.auth.uid
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.villageId == v;
       allow delete: if false;
     }
   }
